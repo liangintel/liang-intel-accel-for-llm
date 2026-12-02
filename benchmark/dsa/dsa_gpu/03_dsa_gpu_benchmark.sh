@@ -59,8 +59,6 @@ trap give_back EXIT
 [[ -c /dev/gdrdrv ]] || die "/dev/gdrdrv missing: load the GDRCopy driver (sudo tools/install_gdr_driver.sh, then modprobe gdrdrv)"
 ldconfig -p | grep -q 'libcuda.so.1' || die "libcuda.so.1 not found (NVIDIA driver)"
 command -v nvidia-smi >/dev/null || die "nvidia-smi not found"
-grep -q 'sm_on' /proc/cmdline ||
-    echo "WARNING: kernel cmdline lacks intel_iommu=on,sm_on; DSA needs scalable mode (SVA) to address user memory" >&2
 
 mkdir -p "$OUTDIR"
 CSV=$OUTDIR/results.csv
