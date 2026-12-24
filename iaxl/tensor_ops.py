@@ -15,7 +15,7 @@ __all__ = ["SliceCopier", "copy_slices"]
 class SliceCopier:
     """Reusable IAXL copy: gpu.select(dim, index[i]) <-> cpu[cpu_index[i]].
 
-    Exactly one of `src` / `out` is a CUDA tensor; the other is a CPU tensor whose
+    Exactly one of `src` / `out` is a CUDA or XPU tensor; the other is a CPU tensor whose
     dim 0 is the block dimension. Both are registered as KV pools for the lifetime
     of the copier; call close() (or let it be garbage collected) to unregister.
     """
@@ -29,12 +29,12 @@ class SliceCopier:
         out: torch.Tensor,
         cpu_index: Sequence[int] | torch.Tensor | None = None,
     ) -> None:
-        if src.is_cuda and not out.is_cuda:
+        if (src.is_cuda or src.is_xpu) and out.is_cpu:
             gpu, cpu, direction = src, out, GpuTransferDirection.D2H
-        elif out.is_cuda and not src.is_cuda:
+        elif (out.is_cuda or out.is_xpu) and src.is_cpu:
             gpu, cpu, direction = out, src, GpuTransferDirection.H2D
         else:
-            raise TypeError("exactly one of src and out must be a CUDA tensor")
+            raise TypeError("exactly one of src and out must be a CUDA or XPU tensor, the other a CPU tensor")
 
         index = index.tolist() if isinstance(index, torch.Tensor) else list(index)
         if cpu_index is None:
@@ -53,15 +53,15 @@ class SliceCopier:
         if not gpu.is_contiguous() or not cpu.is_contiguous():
             raise ValueError("src and out must be contiguous")
         if cpu.dtype != gpu.dtype or cpu.shape[1:] != gpu.shape[:dim] + gpu.shape[dim + 1 :]:
-            raise ValueError("cpu rows must match the CUDA tensor slice")
+            raise ValueError("cpu rows must match the GPU tensor slice")
 
         self._index, self._cpu_index = index, cpu_index
         self._gpu_name = f"slice.gpu.{gpu.data_ptr():#x}"
         self._cpu_name = f"slice.cpu.{cpu.data_ptr():#x}"
         _iqt.register_kv_pool_gpu(self._gpu_name, gpu)
         _iqt.register_kv_pool_cpu(self._cpu_name, cpu)
-        self._work_stream = torch.cuda.Stream(device=gpu.device)
-        backend = "dsa" if envs.IAXL_DSA_GD_ENABLE else "cuda"
+        self._work_stream = getattr(torch, gpu.device.type).Stream(device=gpu.device)
+        backend = "dsa" if envs.IAXL_DSA_GD_ENABLE else gpu.device.type
         self._context = Context.create(
             self._gpu_name, self._cpu_name, direction, f"copy_slices_{backend}", self._work_stream
         )

@@ -25,18 +25,37 @@ validate_tp_size() {
     fi
 }
 
+# Same "index, pci_bus, uuid" rows as nvidia-smi for Intel GPUs; Level Zero numbers them in PCI order.
+intel_gpu_query() {
+    local path driver index=0
+
+    for path in /sys/bus/pci/devices/*; do
+        [[ "$(<"$path/vendor")" == 0x8086 && "$(<"$path/class")" == 0x03* && -L "$path/driver" ]] || continue
+        driver=$(basename "$(readlink -f "$path/driver")")
+        [[ "$driver" == xe || "$driver" == i915 ]] || continue
+        echo "$index, ${path##*/}, none"
+        index=$((index + 1))
+    done
+}
+
 # gpu_rows <tp_size> [rank GPUs]: rank r uses the r-th entry (nvidia-smi index or UUID); none given = all GPUs in nvidia-smi order.
+# DEVICE=xpu: entries are Level Zero device indices.
 gpu_rows() {
     local tp_size=$1
     local rank_gpus=${2:-}
     local gpu_output rank_gpu row index pci_bus uuid
 
     validate_tp_size "$tp_size" || return 1
-    if ! command -v nvidia-smi >/dev/null 2>&1; then
+    if [[ "${DEVICE:-cuda}" == xpu ]]; then
+        gpu_output=$(intel_gpu_query)
+        if [[ -z "$gpu_output" ]]; then
+            echo "ERROR: no Intel GPU bound to xe or i915 was found" >&2
+            return 1
+        fi
+    elif ! command -v nvidia-smi >/dev/null 2>&1; then
         echo "ERROR: nvidia-smi is required to detect GPU NUMA nodes" >&2
         return 1
-    fi
-    if ! gpu_output=$(nvidia-smi --query-gpu=index,pci.bus_id,uuid --format=csv,noheader,nounits); then
+    elif ! gpu_output=$(nvidia-smi --query-gpu=index,pci.bus_id,uuid --format=csv,noheader,nounits); then
         echo "ERROR: failed to query GPU PCI information with nvidia-smi" >&2
         return 1
     fi
@@ -176,7 +195,7 @@ cpu_auto_detect() {
 
     validate_tp_size "$tp_size" || return 1
     if ! gpu_output=$(gpu_rows "$tp_size" "$rank_gpus" 2>/dev/null); then
-        echo "WARNING: no usable NVIDIA GPU detected, splitting CPUs evenly across $tp_size ranks" >&2
+        echo "WARNING: no usable GPU detected, splitting CPUs evenly across $tp_size ranks" >&2
         cpu_even_split "$tp_size"
         return
     fi
@@ -287,12 +306,20 @@ qat_auto_detect() {
 # Assign one distinct enabled, dedicated user work queue per worker.  Several
 # work queues may belong to the same physical DSA device; dedicated queues may
 # not be assigned to more than one worker.  Keep the existing strict NUMA
-# affinity: no cross-node fallback that could silently hurt transfer latency.
+# affinity: no cross-socket fallback that could silently hurt transfer latency.
+# With sub-NUMA clustering a GPU's node may have no DSA, so another node of the
+# same socket is accepted when its own node has no free queue.
+numa_socket() {
+    local cpu_list
+    cpu_list=$(<"/sys/devices/system/node/node$1/cpulist")
+    cat "/sys/devices/system/cpu/cpu${cpu_list%%[-,]*}/topology/physical_package_id"
+}
+
 dsa_auto_detect() {
     local tp_size=${1:-${TP_SIZE:-}}
     local rank_gpus=${2:-}
     local gpu_output rank gpu_index pci_bus gpu_numa dsa_path dsa_name dsa_numa dsa_id wq_path
-    local selected_dsa selected_wq selected_count dsa_count wq result total_wqs=0
+    local selected_dsa selected_wq selected_count dsa_count wq result total_wqs=0 match
     local -a gpu_rows=() dsa_paths=() rank_wqs=() candidate_wqs=()
     local -A used_wqs=() dsa_rank_count=()
 
@@ -335,41 +362,48 @@ dsa_auto_detect() {
         selected_dsa=""
         selected_wq=""
         selected_count=0
-        for dsa_path in "${dsa_paths[@]}"; do
-            dsa_name=${dsa_path##*/}
-            [[ -r "$dsa_path/numa_node" ]] || continue
-            dsa_numa=$(<"$dsa_path/numa_node")
-            [[ "$dsa_numa" == "$gpu_numa" ]] || continue
+        for match in node socket; do
+            [[ -z "$selected_wq" ]] || break
+            for dsa_path in "${dsa_paths[@]}"; do
+                dsa_name=${dsa_path##*/}
+                [[ -r "$dsa_path/numa_node" ]] || continue
+                dsa_numa=$(<"$dsa_path/numa_node")
+                if [[ "$match" == node ]]; then
+                    [[ "$dsa_numa" == "$gpu_numa" ]] || continue
+                else
+                    [[ "$(numa_socket "$dsa_numa")" == "$(numa_socket "$gpu_numa")" ]] || continue
+                fi
 
-            # Spread ranks across NUMA-local physical DSAs before sharing a DSA.
-            # dsa_paths is sorted numerically; retain the first device on ties.
-            dsa_count=${dsa_rank_count[$dsa_name]:-0}
-            if [[ -n "$selected_wq" ]] && ((dsa_count >= selected_count)); then
-                continue
-            fi
+                # Spread ranks across NUMA-local physical DSAs before sharing a DSA.
+                # dsa_paths is sorted numerically; retain the first device on ties.
+                dsa_count=${dsa_rank_count[$dsa_name]:-0}
+                if [[ -n "$selected_wq" ]] && ((dsa_count >= selected_count)); then
+                    continue
+                fi
 
-            dsa_id=${dsa_name#dsa}
-            mapfile -t candidate_wqs < <(
-                for wq_path in /sys/bus/dsa/devices/wq"$dsa_id".*; do
-                    [[ -e "$wq_path" ]] || continue
-                    [[ -r "$wq_path/type" && -r "$wq_path/state" && -r "$wq_path/mode" ]] || continue
-                    [[ "$(<"$wq_path/type")" == "user" ]] || continue
-                    [[ "$(<"$wq_path/state")" == "enabled" ]] || continue
-                    [[ "$(<"$wq_path/mode")" == "dedicated" ]] || continue
-                    basename "$wq_path"
-                done | sort -V
-            )
-            for wq in "${candidate_wqs[@]}"; do
-                [[ -z "${used_wqs[$wq]:-}" ]] || continue
-                selected_dsa=$dsa_name
-                selected_wq=$wq
-                selected_count=$dsa_count
-                break
+                dsa_id=${dsa_name#dsa}
+                mapfile -t candidate_wqs < <(
+                    for wq_path in /sys/bus/dsa/devices/wq"$dsa_id".*; do
+                        [[ -e "$wq_path" ]] || continue
+                        [[ -r "$wq_path/type" && -r "$wq_path/state" && -r "$wq_path/mode" ]] || continue
+                        [[ "$(<"$wq_path/type")" == "user" ]] || continue
+                        [[ "$(<"$wq_path/state")" == "enabled" ]] || continue
+                        [[ "$(<"$wq_path/mode")" == "dedicated" ]] || continue
+                        basename "$wq_path"
+                    done | sort -V
+                )
+                for wq in "${candidate_wqs[@]}"; do
+                    [[ -z "${used_wqs[$wq]:-}" ]] || continue
+                    selected_dsa=$dsa_name
+                    selected_wq=$wq
+                    selected_count=$dsa_count
+                    break
+                done
             done
         done
 
         if [[ -z "$selected_wq" ]]; then
-            echo "ERROR: no unused enabled dedicated user DSA work queue on NUMA $gpu_numa for GPU $gpu_index (rank $rank)" >&2
+            echo "ERROR: no unused enabled dedicated user DSA work queue on the socket of NUMA $gpu_numa for GPU $gpu_index (rank $rank)" >&2
             return 1
         fi
         used_wqs[$selected_wq]=1

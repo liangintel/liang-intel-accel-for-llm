@@ -29,7 +29,7 @@ using kv_pool::PoolDevice;
 // Serialises batch submission and mapping release; dsa_memcpy_batch_wait() needs no lock.
 static std::mutex dsa_context_mutex;
 
-// One GDRCopy mapping per underlying storage: packed layer views share the same allocation.
+// One BAR mapping per underlying storage: packed layer views share the same allocation.
 struct DsaRegion {
     void *bar_base = nullptr;
     size_t bytes = 0;
@@ -54,8 +54,8 @@ static void dsa_on_register(const KVPool &p) {
                         dsa_gd_default_gpu_bar_addr(p.storage_base, p.storage_bytes, &bar_base) == 0;
     if (!mapped)
         fprintf(stderr,
-                "dsa: GDRCopy cannot map KV storage for pool %s (%zu bytes); the GPU BAR1 may be "
-                "smaller than the KV cache. Set IAXL_DSA_GD_ENABLE=0 to copy with CUDA instead.\n",
+                "dsa: cannot map KV storage for pool %s (%zu bytes); the GPU BAR may be "
+                "smaller than the KV cache. Set IAXL_DSA_GD_ENABLE=0 to copy with the GPU instead.\n",
                 p.name.c_str(), p.storage_bytes);
     IAXL_CHECK(mapped, "dsa: KV pool registration failed");
     it->second.bar_base = bar_base;
@@ -97,7 +97,7 @@ bool dsa_copy_chunks_batch(char *gpu_bar_base, int64_t chunk_stride, int64_t pag
         return false;
     const int64_t crossover_kb =
         is_h2d ? envs.IAXL_DSA_H2D_CROSSOVER_KB : envs.IAXL_DSA_D2H_CROSSOVER_KB;
-    if (crossover_kb > 0 && page_bytes >= crossover_kb * 1024) // CUDA batch was measured faster
+    if (crossover_kb > 0 && page_bytes >= crossover_kb * 1024) // the GPU copy was measured faster
         return false;
 
     std::lock_guard<std::mutex> lock(dsa_context_mutex);

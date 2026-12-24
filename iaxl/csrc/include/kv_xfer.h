@@ -41,13 +41,13 @@ void context_work_wait_event(context_t ctx, event_t event);
 void context_cur_wait_event(context_t ctx, event_t event);
 void context_work_wait_cur(context_t ctx);
 void context_sync_cur(context_t ctx);
-#if defined(CUDA_SUPPORT)
+#if defined(CUDA_SUPPORT) || defined(DSA_SUPPORT)
 void context_record_cur_event(context_t ctx, event_t event);
 #endif
 
-#if defined(CUDA_SUPPORT) && defined(DSA_SUPPORT)
+#if defined(DSA_SUPPORT)
 
-// Adds the kv_pool hooks that map every GPU KV pool through GDRCopy once, at registration.
+// Adds the kv_pool hooks that map every GPU KV pool once, at registration (GDRCopy or dma-buf).
 void dsa_install_pool_hooks();
 // BAR address of a registered GPU KV pool base, or nullptr when IAXL_DSA_GD_ENABLE=0.
 void *dsa_gpu_bar_base(char *gpu_base);
@@ -92,7 +92,7 @@ inline const Ops &gpu_ops() {
                          copy_chunk,            copy_chunks_batch,      context_record_event,
                          context_work_wait_event, context_cur_wait_event, context_work_wait_cur,
                          context_sync_cur,
-#if defined(CUDA_SUPPORT) && defined(DSA_SUPPORT)
+#if defined(DSA_SUPPORT)
                          dsa_copy_wait,         context_record_cur_event
 #else
                          nullptr,               nullptr

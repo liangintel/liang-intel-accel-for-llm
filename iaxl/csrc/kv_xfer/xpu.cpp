@@ -115,6 +115,10 @@ struct XferContext {
     char *gpu_base_ptr;
     int64_t chunk_stride;
     int64_t page_bytes;
+#if defined(DSA_SUPPORT)
+    char *gpu_bar_base = nullptr;
+    uint64_t dsa_ticket = 0;
+#endif
 };
 
 static inline XferContext *as_ctx(context_t c) { return static_cast<XferContext *>(c); }
@@ -146,6 +150,9 @@ context_t context_create(char *gpu_base_ptr, int device_index, int64_t chunk_str
     x->gpu_base_ptr = gpu_base_ptr;
     x->chunk_stride = chunk_stride;
     x->page_bytes = page_bytes;
+#if defined(DSA_SUPPORT)
+    x->gpu_bar_base = static_cast<char *>(dsa_gpu_bar_base(gpu_base_ptr));
+#endif
     return x;
 }
 
@@ -185,6 +192,14 @@ void context_work_wait_cur(context_t ctx) {
 
 void context_sync_cur(context_t ctx) { gpu_stream_synchronize(as_ctx(ctx)->cur_stream); }
 
+#if defined(DSA_SUPPORT)
+void context_record_cur_event(context_t ctx, event_t event) {
+    gpu_event_record(static_cast<GpuEvent_t>(event), as_ctx(ctx)->cur_stream);
+}
+
+void dsa_copy_wait(context_t ctx) { dsa_wait_ticket(as_ctx(ctx)->dsa_ticket); }
+#endif
+
 void copy_chunk(context_t ctx, char *cpu_base, int64_t chunk_index, bool h2d) {
     XferContext *x = as_ctx(ctx);
     gpu_set_device(x->device_index);
@@ -205,6 +220,18 @@ void copy_chunks_batch(context_t ctx, const std::vector<int64_t> &chunk_indices,
                        const std::vector<char *> &cpu_ptrs, bool h2d) {
     XferContext *x = as_ctx(ctx);
     gpu_set_device(x->device_index);
+#if defined(DSA_SUPPORT)
+    if (dsa_copy_chunks_batch(x->gpu_bar_base, x->chunk_stride, x->page_bytes, h2d, chunk_indices,
+                              cpu_ptrs, x->dsa_ticket)) {
+        static std::once_flag dsa_h2d_noted;
+        static std::once_flag dsa_d2h_noted;
+        std::call_once(h2d ? dsa_h2d_noted : dsa_d2h_noted, [h2d] {
+            fprintf(stderr, "[kv_xfer] copy_chunks_batch %s: using Intel DSA backend\n",
+                    h2d ? "H2D" : "D2H");
+        });
+        return;
+    }
+#endif
     GpuStream_t stream = x->work_stream;
     for (size_t i = 0; i < chunk_indices.size(); i++) {
         char *gpu_base = x->gpu_base_ptr + chunk_indices[i] * x->chunk_stride;

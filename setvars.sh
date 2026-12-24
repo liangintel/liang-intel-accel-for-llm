@@ -56,7 +56,7 @@ export IAXL_KV_COMPRESSION=${IAXL_KV_COMPRESSION:-1} # Enable DEFLATE compressio
 export IAXL_QAT_ZIP_ENABLE=${IAXL_QAT_ZIP_ENABLE:-1} # Enable QAT compression workers (0/1)
 export IAXL_IAA_ZIP_ENABLE=${IAXL_IAA_ZIP_ENABLE:-0} # Enable IAA (QPL) compression workers (0/1)
 export IAXL_CPU_ZIP_ENABLE=${IAXL_CPU_ZIP_ENABLE:-0} # Enable CPU compression workers (0/1); costs a lot of CPU, keep off unless needed
-export IAXL_DSA_GD_ENABLE=${IAXL_DSA_GD_ENABLE:-0}   # Use Intel DSA + GDRCopy transfers (0/1)
+export IAXL_DSA_GD_ENABLE=${IAXL_DSA_GD_ENABLE:-0}   # Use Intel DSA for GPU<->host transfers: GDRCopy (cuda) or dma-buf (xpu) (0/1)
 
 # ---- Async KV load ----------------------------------------------------------
 export KVSHRINK_VLLM_KV_ASYNC_LOAD_ENABLED=${KVSHRINK_VLLM_KV_ASYNC_LOAD_ENABLED:-1}      # Enable asynchronous KV loading (0/1)
@@ -70,7 +70,13 @@ export TP_SIZE="${TP_SIZE:-$IAXL_DEFAULT_TP_SIZE}" # Tensor-parallel worker coun
 export DP_SIZE="${DP_SIZE:-$IAXL_DEFAULT_DP_SIZE}" # Data-parallel group count (default 1)
 # Total workers = one per (dp, tp) pair; CPU/QAT/DSA specs are indexed per worker.
 NUM_WORKERS=$(iaxl_num_workers) || return 1 2>/dev/null || exit 1
-VLLM_CPU_OMP_THREADS_BIND="${VLLM_CPU_OMP_THREADS_BIND:-$(cpu_auto_detect "$NUM_WORKERS" "${CUDA_VISIBLE_DEVICES:-}")}" || return 1 2>/dev/null || exit 1
+# GPUs of the ranks, for NUMA-aware CPU / DSA assignment. Level Zero keeps PCI order whatever the mask order.
+if [[ "$DEVICE" == xpu ]]; then
+    RANK_GPUS=$(tr ',' '\n' <<<"${ZE_AFFINITY_MASK:-}" | cut -d. -f1 | sort -nu | paste -sd,)
+else
+    RANK_GPUS=${CUDA_VISIBLE_DEVICES:-}
+fi
+VLLM_CPU_OMP_THREADS_BIND="${VLLM_CPU_OMP_THREADS_BIND:-$(cpu_auto_detect "$NUM_WORKERS" "$RANK_GPUS")}" || return 1 2>/dev/null || exit 1
 export VLLM_CPU_OMP_THREADS_BIND # Per-worker CPU affinity (one entry per global rank)
 export KVSHRINK_CPU_OMP_THREADS_BIND="${KVSHRINK_CPU_OMP_THREADS_BIND:-$VLLM_CPU_OMP_THREADS_BIND}" # Per-worker CPUs for iaxl threads (one entry per global rank)
 rank_cpu_counts "$VLLM_CPU_OMP_THREADS_BIND" "$NUM_WORKERS" || return 1 2>/dev/null || exit 1
@@ -85,9 +91,14 @@ case "${IAXL_QAT_ZIP_ENABLE,,}" in
 esac
 case "${IAXL_DSA_GD_ENABLE,,}" in
     1|true|yes|on)
-        KVSHRINK_DSA_DEVICES="${KVSHRINK_DSA_DEVICES:-$(dsa_auto_detect "$NUM_WORKERS" "${CUDA_VISIBLE_DEVICES:-}")}" || return 1 2>/dev/null || exit 1
+        KVSHRINK_DSA_DEVICES="${KVSHRINK_DSA_DEVICES:-$(dsa_auto_detect "$NUM_WORKERS" "$RANK_GPUS")}" || return 1 2>/dev/null || exit 1
         export KVSHRINK_DSA_DEVICES # Per-rank DSA work queues
         export IAXL_DSA_WQS="${IAXL_DSA_WQS:-${KVSHRINK_DSA_DEVICES%%|*}}" # Use rank 0 DSA work queues by default
+        if [[ "$DEVICE" == xpu ]]; then
+            # Block sizes from which the B70 copy engine beats DSA; the calibration below is CUDA only.
+            export IAXL_DSA_H2D_CROSSOVER_KB=${IAXL_DSA_H2D_CROSSOVER_KB:-512}
+            export IAXL_DSA_D2H_CROSSOVER_KB=${IAXL_DSA_D2H_CROSSOVER_KB:-256}
+        fi
         ;;
     *)
         unset KVSHRINK_DSA_DEVICES
@@ -183,7 +194,7 @@ validate_omp_config "$MIN_RANK_CPU_COUNT" || return 1 2>/dev/null || exit 1
 export IAXL_LD_PRELOAD=${IAXL_LD_PRELOAD:-/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4:/usr/local/lib/libiomp5.so}
 export TCMALLOC_RELEASE_RATE=${TCMALLOC_RELEASE_RATE:-0} # Keep freed memory in tcmalloc instead of returning it to the OS
 
-# ---- Intel DSA (host<->device copy accelerator, CUDA only) ------------------
+# ---- Intel DSA (host<->device copy accelerator, CUDA and XPU) ---------------
 export IAXL_DSA_WQS=${IAXL_DSA_WQS:-wq0.0}                             # Comma/space separated DSA work-queue names
 
 # ---- Debug / profiling ------------------------------------------------------
